@@ -1686,8 +1686,11 @@ func (c *Controller) noteBlocked(pp scheduler.PoolPlan) {
 	if pp.Holding != "" {
 		c.log.Info("a pool holds room for its next runner", "pool", pp.PoolName, "holding", pp.Holding)
 	}
+	// Why a pool held nothing is written every pass a reserving pool has jobs
+	// waiting, thousands of lines a day; it is for diagnosing a hold, so it is
+	// at debug, where log.level can bring it back.
 	if pp.HoldSkipped != "" && pp.QueuedMatched > 0 {
-		c.log.Info("a pool holds no room this pass", "pool", pp.PoolName, "why", pp.HoldSkipped)
+		c.log.Debug("a pool holds no room this pass", "pool", pp.PoolName, "why", pp.HoldSkipped)
 	}
 	c.mu.Lock()
 	if c.blocked == nil {
