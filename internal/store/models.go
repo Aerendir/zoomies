@@ -887,8 +887,8 @@ type RunnerSettings struct {
 	// ReserveRoomAfter turns on room reservation for this pool, which no fleet
 	// setting does: once a job for it has waited this long and no host has
 	// room for its runner, the host where it would fit soonest holds that room
-	// for it -- no other pool starts a runner there that would take it, and
-	// idle reusable runners of other pools on it are drained -- until the
+	// for it (no other pool starts a runner there that would take it, and
+	// idle reusable runners of other pools on it are drained) until the
 	// runner fits. The hold is worked out again at every pass from the jobs
 	// waiting, so with none waiting nothing is held. Nil leaves it off; zero
 	// holds as soon as the job is counted as demand.
