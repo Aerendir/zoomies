@@ -292,6 +292,7 @@ Flags:
   --provider-selector        only let providers that match rent machines for this pool, e.g. site=garage or kind=proxmox; name and kind need no label; empty means any provider
   --provision-timeout        override scheduler.provision_timeout for this pool, e.g. 30m (empty follows the fleet; 0 never gives up)
   --pull-policy=if-not-present if-not-present, always, or pinned-only
+  --reserve-room-after       hold room for this pool's next runner once a job has waited this long and no host has room for it (empty turns it off; 0 holds at once)
   --run-as-root              run job steps as root inside the runner
   --runner-group             the GitHub runner group to register into
   --runner-version           pin the actions/runner release
@@ -377,6 +378,7 @@ Flags:
   --provider-selector        only let providers that match rent machines for this pool, e.g. site=garage or kind=proxmox; name and kind need no label; empty means any provider
   --provision-timeout        override scheduler.provision_timeout for this pool, e.g. 30m (empty follows the fleet; 0 never gives up)
   --pull-policy=if-not-present if-not-present, always, or pinned-only
+  --reserve-room-after       hold room for this pool's next runner once a job has waited this long and no host has room for it (empty turns it off; 0 holds at once)
   --run-as-root              run job steps as root inside the runner
   --runner-group             the GitHub runner group to register into
   --runner-version           pin the actions/runner release

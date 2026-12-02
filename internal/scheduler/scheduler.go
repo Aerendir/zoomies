@@ -358,8 +358,15 @@ type PoolPlan struct {
 	// more than any host that can run the pool has to give. Such a job is
 	// placed as it always was, and is likely to fail the way it did before;
 	// only a larger host fixes it, which is why it is reported.
-	HistoryUnfit string   `json:"history_unfit,omitempty"`
-	Actions      []Action `json:"actions,omitempty"`
+	HistoryUnfit string `json:"history_unfit,omitempty"`
+	// Holding says the pool is holding room on a host for its next runner:
+	// a job of it has waited its reserve_room_after, no host has room, and
+	// that host is where it fits soonest. Empty when nothing is held.
+	Holding string `json:"holding,omitempty"`
+	// HoldSkipped says why a pool with reserve_room_after held nothing this
+	// pass. It is for diagnosing the hold while it is on trial.
+	HoldSkipped string   `json:"hold_skipped,omitempty"`
+	Actions     []Action `json:"actions,omitempty"`
 }
 
 // Plan is one tick's worth of decisions.
@@ -877,6 +884,9 @@ func (t *tick) allocate(pools []*store.Pool, plans []PoolPlan, runners map[strin
 		byID[plans[i].PoolID] = &plans[i]
 	}
 
+	// Room is held before anything is granted, so that no pool, whatever its
+	// priority, starts a runner this pass in the room a waiting pool holds.
+	t.holdRoom(tiers, byID, runners, demand)
 	// The share across tiers is granted before any tier is served, so that
 	// what is left is what priority then decides.
 	shared, floor := t.shareAcrossTiers(tiers, byID, runners, demand)
@@ -981,6 +991,130 @@ func (t *tick) shareAcrossTiers(tiers []*store.Pool, byID map[string]*PoolPlan, 
 		}
 	}
 	return granted, floor
+}
+
+// holdRoom holds, for every pool that asks for it, room on the host where its
+// next runner fits soonest.
+//
+// A runner larger than the room a finishing job frees is otherwise never
+// placed while the queue is long: each pass the smaller runners of other pools
+// take the room as it frees, a little at a time, and the large one never finds
+// enough left at once. A pool with reserve_room_after set whose oldest job has
+// waited that long, and which no host has room for now, holds its runner's
+// size on one host: no other pool starts a runner there that would cut into
+// it, and the idle reusable runners of other pools there are drained, since a
+// reusable runner keeps its room for as long as GitHub keeps giving it jobs.
+// Nothing running is interrupted: the room fills as the work on the host ends.
+//
+// The hold lives for one pass. It is worked out again from the jobs waiting
+// at every pass, so a pool with nothing waiting holds nothing and the room is
+// everyone's again. One host holds for one pool at a time; pools are served in
+// the order allocate ranks them, priority first.
+func (t *tick) holdRoom(tiers []*store.Pool, byID map[string]*PoolPlan, runners map[string][]*store.Runner, demand map[string][]*store.Job) {
+	for _, p := range tiers {
+		after := p.RunnerSettings.ReserveRoomAfter
+		pp := byID[p.ID]
+		if after == nil || !p.Enabled {
+			continue
+		}
+		skip := func(why string) { pp.HoldSkipped = why }
+		switch {
+		case pp.Desired <= pp.Current+creates(pp.Actions):
+			skip(fmt.Sprintf("desired %d, current %d, creating %d, queued %d", pp.Desired, pp.Current, creates(pp.Actions), len(demand[p.ID])))
+			continue
+		case pp.Failing != "":
+			skip("failing: " + pp.Failing)
+			continue
+		case pp.Held != "":
+			skip("held: " + pp.Held)
+			continue
+		case !t.waitedFor(demand[p.ID], after.Duration()):
+			skip("no job has waited " + formatDuration(after.Duration()))
+			continue
+		}
+		if t.hosts.pick(p, nil) != nil {
+			skip("it fits now")
+			continue
+		}
+		if h, _, _ := t.hosts.pickReduced(p, nil); h != nil {
+			// It fits at a size the pool itself accepts: placing it there is
+			// the pool's own answer, and holding room for the standard would
+			// drain other pools' runners for a runner that can start now.
+			skip("it fits at a reduced size")
+			continue
+		}
+		h := t.hosts.holdHost(p)
+		if h == nil {
+			skip("no host could hold it")
+			continue
+		}
+		room := Reserve(p, h)
+		before := t.hosts.leftFor(h, p)
+		if t.hosts.holds == nil {
+			t.hosts.holds = make(map[string]roomHold)
+		}
+		t.hosts.holds[h.ID] = roomHold{poolID: p.ID, room: room}
+		// Idle reusable runners are drained only for the room that is missing,
+		// and only as many as cover it. A host that already has the room and
+		// refuses the runner for another reason (CPU pressure, a start still
+		// warming, its disk) gains nothing from losing them, and their pool
+		// then meets its next burst with no runner and rebuilds one start at a
+		// time.
+		// Disk is left out: draining an idle runner frees none.
+		drained := 0
+		have, alloc := before, t.hosts.alloc[h.ID]
+		enough := func() bool {
+			return (!alloc.CPUsKnown || have.CPUs+cpuEpsilon >= room.CPUs) &&
+				(!alloc.MemoryKnown || have.MemoryMB >= room.MemoryMB)
+		}
+		for _, q := range tiers {
+			if q.ID == p.ID || q.Ephemeral {
+				continue
+			}
+			qp := byID[q.ID]
+			for _, r := range runners[q.ID] {
+				if enough() {
+					break
+				}
+				if r == nil || r.HostID != h.ID || r.State != store.RunnerIdle || t.stillRunning[r.ID] || draining(qp.Actions, r.ID) {
+					continue
+				}
+				qp.Actions = append(qp.Actions, t.action(ActionDrain, q, r,
+					fmt.Sprintf("room on this host is held for %s, whose jobs are waiting", p.Name)))
+				drained++
+				freed := Reserve(q, h)
+				have.CPUs += freed.CPUs
+				have.MemoryMB += freed.MemoryMB
+			}
+		}
+		b := t.hosts.why(p)
+		pp.Holding = fmt.Sprintf("holding %s on %s for its next runner: a job has waited %s and no host has room (%s; %.2f CPU and %d MB unpromised there)",
+			sizePhrase(room.CPUs, room.MemoryMB), h.Name, formatDuration(t.now.Sub(demand[p.ID][0].QueuedAt)), b.what, before.CPUs, before.MemoryMB)
+		if drained > 0 {
+			pp.Holding += fmt.Sprintf("; %s of other pools drained there", plural(drained, "idle reusable runner"))
+		}
+	}
+}
+
+// waitedFor reports whether the oldest of these queued jobs has waited at
+// least d, measured against the snapshot's time.
+func (t *tick) waitedFor(queued []*store.Job, d time.Duration) bool {
+	for _, j := range queued {
+		if !j.QueuedAt.IsZero() && t.now.Sub(j.QueuedAt) >= d {
+			return true
+		}
+	}
+	return false
+}
+
+// draining reports whether these actions already drain the runner.
+func draining(actions []Action, runnerID string) bool {
+	for _, a := range actions {
+		if a.Kind == ActionDrain && a.RunnerID == runnerID {
+			return true
+		}
+	}
+	return false
 }
 
 // waitedAnInterval reports whether any of these queued jobs has waited at
@@ -1162,6 +1296,9 @@ func (t *tick) grant(p *store.Pool, plan *PoolPlan, runners []*store.Runner, que
 		if held, ok := heldOff[placed[0].hostID]; ok {
 			plan.History = "shadow: history sizing would have " + held
 		}
+	}
+	if hold, ok := t.hosts.holds[placed[0].hostID]; ok && hold.poolID != p.ID {
+		reason += fmt.Sprintf(" (beside %s held on this host for another pool)", sizePhrase(hold.room.CPUs, hold.room.MemoryMB))
 	}
 	action := Action{Kind: ActionCreate, PoolID: p.ID, PoolName: p.Name, HostID: placed[0].hostID, Reason: reason, Size: placed[0].size, SizedFromHistory: placed[0].raised}
 	if demandIndex >= 0 && demandIndex < len(plan.pending) {
@@ -1430,6 +1567,15 @@ type hostSet struct {
 	// maxMultiple is how many times its slot's share of memory a runner sized from
 	// history may be given; see Snapshot.HistoryMaxMultiple.
 	maxMultiple int
+	// holds is the room held on a host for one pool's next runner this pass;
+	// see holdRoom. Every other pool sees that room, and one slot, as taken.
+	holds map[string]roomHold
+}
+
+// roomHold is the room one host holds for one pool.
+type roomHold struct {
+	poolID string
+	room   Reservation
 }
 
 // startingAtOnce sets how many runners a host under CPU pressure may have
@@ -1602,6 +1748,10 @@ func (hs *hostSet) placeAvoiding(p *store.Pool, n int, avoid map[string]bool) []
 		hs.left[h.ID] = l
 		hs.promisedMemory[h.ID] -= res.MemoryMB
 		hs.ours[h.ID] = true
+		if hold, ok := hs.holds[h.ID]; ok && hold.poolID == p.ID {
+			// The runner the room was held for has it now.
+			delete(hs.holds, h.ID)
+		}
 		if cpu, ok := hs.observedCPU[h.ID]; ok {
 			hs.observedCPU[h.ID] = max(cpu-res.CPUs, 0)
 		}
@@ -1626,7 +1776,7 @@ func (hs *hostSet) pickReduced(p *store.Pool, avoid map[string]bool) (*store.Hos
 	}
 	var best, bestAvoided *option
 	for _, h := range hs.hosts {
-		if hs.free[h.ID] <= 0 || !HostCanRun(h, p, hs.now) || !hs.platform.matches(p, h) ||
+		if hs.slotsFor(h, p) <= 0 || !HostCanRun(h, p, hs.now) || !hs.platform.matches(p, h) ||
 			hs.startsFull(h) ||
 			(hs.need != nil && hs.shortOf(h, p, *hs.need) != "") {
 			continue
@@ -1706,7 +1856,7 @@ func (hs *hostSet) eligible(h *store.Host, p *store.Pool) bool {
 // eligibleAsSized is eligible without a job history's requirement: whether h
 // would take a runner of p at the pool's own size.
 func (hs *hostSet) eligibleAsSized(h *store.Host, p *store.Pool) bool {
-	return hs.free[h.ID] > 0 && hs.hasRoom(h, p) && HostCanRun(h, p, hs.now) && hs.platform.matches(p, h) &&
+	return hs.slotsFor(h, p) > 0 && hs.hasRoom(h, p) && HostCanRun(h, p, hs.now) && hs.platform.matches(p, h) &&
 		!hs.startsFull(h)
 }
 
@@ -1721,7 +1871,51 @@ func (hs *hostSet) hasRoom(h *store.Host, p *store.Pool) bool {
 func (hs *hostSet) leftFor(h *store.Host, p *store.Pool) Reservation {
 	l := hs.left[h.ID]
 	l.MemoryMB = hs.memoryLeft(h, p)
+	if hold, ok := hs.holds[h.ID]; ok && hold.poolID != p.ID {
+		l.CPUs -= hold.room.CPUs
+		l.MemoryMB -= hold.room.MemoryMB
+		l.DiskMB -= hold.room.DiskMB
+	}
 	return l
+}
+
+// slotsFor is the free slots on h as a runner of p sees them: one fewer for a
+// pool other than the one h holds room for.
+func (hs *hostSet) slotsFor(h *store.Host, p *store.Pool) int {
+	if hold, ok := hs.holds[h.ID]; ok && hold.poolID != p.ID {
+		return hs.free[h.ID] - 1
+	}
+	return hs.free[h.ID]
+}
+
+// holdHost is the host that should hold room for p's next runner: among those
+// that hold nothing yet, have a free slot and would take the runner were they
+// empty, the one with the most of its room still unpromised, which is the one
+// where enough frees up soonest.
+func (hs *hostSet) holdHost(p *store.Pool) *store.Host {
+	var best *store.Host
+	bestScore := -1.0
+	for _, h := range hs.hosts {
+		if _, held := hs.holds[h.ID]; held || hs.free[h.ID] <= 0 || !HostCanRun(h, p, hs.now) {
+			continue
+		}
+		a := hs.alloc[h.ID]
+		if !fits(Reservation{CPUs: a.CPUs, MemoryMB: a.MemoryMB, DiskMB: a.DiskMB}, Reserve(p, h), a) {
+			continue
+		}
+		l := hs.leftFor(h, p)
+		score := 0.0
+		if a.CPUs > 0 {
+			score += l.CPUs / a.CPUs
+		}
+		if a.MemoryMB > 0 {
+			score += float64(l.MemoryMB) / float64(a.MemoryMB)
+		}
+		if best == nil || score > bestScore {
+			best, bestScore = h, score
+		}
+	}
+	return best
 }
 
 // memoryLeft is how much memory h can still give a runner of p.
@@ -1761,7 +1955,29 @@ func (hs *hostSet) memoryLeft(h *store.Host, p *store.Pool) int64 {
 // a copy of its own that a new rule here would have left behind. Room left on
 // the host is the scheduler's own accounting and is checked separately.
 func HostCanRun(h *store.Host, p *store.Pool, now time.Time) bool {
-	return HostAvailable(h, now) && HostCouldRun(h, p)
+	return HostPresent(h, now) && admits(h, p, now) && HostCouldRun(h, p)
+}
+
+// admits is HostAdmissionReason for one pool: a pool that reserves room is not
+// held by sustained CPU pressure alone. On a host that stays near its CPU limit
+// through a wave the hold lifts for seconds at a time, and the large runner a
+// reserving pool waits for went minutes without a start; its maximum bounds
+// what it can add. Memory at the reserve still holds it.
+func admits(h *store.Host, p *store.Pool, now time.Time) bool {
+	if HostAdmissionReason(h, now) == "" {
+		return true
+	}
+	return p != nil && p.RunnerSettings.ReserveRoomAfter != nil && cpuHoldOnly(h, now)
+}
+
+// cpuHoldOnly reports a host whose new starts are held for sustained CPU
+// pressure and for nothing else.
+func cpuHoldOnly(h *store.Host, now time.Time) bool {
+	if !h.Usage.Fresh(now) || !h.Usage.CPUHeld {
+		return false
+	}
+	v := h.Usage.MemoryAvailableMB
+	return v == nil || *v > h.MemoryReserve()
 }
 
 // HostCouldRun is that same rule with the weather left out: whether this host
@@ -1915,7 +2131,7 @@ func (hs *hostSet) why(p *store.Pool) blockage {
 			if detail == "" {
 				detail = naming.ForSentence(h.Name) + ": " + ExcludedBySize(h, p).Reason
 			}
-		case HostAdmissionReason(h, hs.now) != "":
+		case !admits(h, p, hs.now):
 			held++
 			if detail == "" {
 				detail = naming.ForSentence(h.Name) + ": " + HostAdmissionReason(h, hs.now)
